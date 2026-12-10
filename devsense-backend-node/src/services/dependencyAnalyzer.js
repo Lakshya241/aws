@@ -77,11 +77,15 @@ export function buildDependencyGraph(fileList, projectName = null) {
     stemLookup.get(token).add(filePath);
   };
 
+  const codeExts = new Set([".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]);
   for (const filePath of fileList || []) {
     const norm = filePath.replace(/\\/g, "/").toLowerCase();
+    const ext = path.posix.extname(norm);
     const base = path.posix.basename(norm);
-    const stem = path.posix.basename(norm, path.posix.extname(norm));
-    addStem(stem, filePath);
+    const stem = path.posix.basename(norm, ext);
+    if (codeExts.has(ext)) {
+      addStem(stem, filePath);
+    }
     addStem(base, filePath);
     addStem(norm, filePath);
   }

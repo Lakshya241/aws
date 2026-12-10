@@ -259,8 +259,59 @@ export function chunkFileWithMetadata(
   return chunks;
 }
 
-export async function crawlLocalWebpageUrl(targetUrl, maxPages = 10, timeoutMs = 8000) {
+function isPrivateOrLocalHost(hostname) {
+  const host = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host === "::" ||
+    host.startsWith("fe80:") ||
+    host.startsWith("fc") ||
+    host.startsWith("fd")
+  ) {
+    return true;
+  }
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [, aStr, bStr] = ipv4Match;
+    const a = Number(aStr);
+    const b = Number(bStr);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+export function isSafeHttpUrl(urlStr, { allowLocalhost = false } = {}) {
+  try {
+    const parsed = new URL(String(urlStr || "").trim());
+    if (!["http:", "https:"].includes(parsed.protocol)) return false;
+    if (parsed.username || parsed.password) return false;
+    if (!allowLocalhost && isPrivateOrLocalHost(parsed.hostname)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function crawlLocalWebpageUrl(
+  targetUrl,
+  maxPages = 10,
+  timeoutMs = 8000,
+  { allowLocalhost = true } = {}
+) {
   const visited = new Set();
+  if (!isSafeHttpUrl(targetUrl, { allowLocalhost })) {
+    return [];
+  }
   const queue = [targetUrl];
   let parsedRoot;
   try {
@@ -273,14 +324,34 @@ export async function crawlLocalWebpageUrl(targetUrl, maxPages = 10, timeoutMs =
   while (queue.length > 0 && visited.size < maxPages) {
     const current = queue.shift();
     if (!current || visited.has(current)) continue;
+    if (!isSafeHttpUrl(current, { allowLocalhost })) continue;
     visited.add(current);
 
     let htmlText = "";
     try {
-      const resp = await fetch(current, { signal: AbortSignal.timeout(timeoutMs) });
+      const resp = await fetch(current, {
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get("location");
+        if (loc) {
+          const redirected = new URL(loc, current);
+          redirected.hash = "";
+          if (
+            redirected.host === parsedRoot.host &&
+            isSafeHttpUrl(redirected.toString(), { allowLocalhost }) &&
+            !visited.has(redirected.toString())
+          ) {
+            queue.push(redirected.toString());
+          }
+        }
+        continue;
+      }
       const ct = resp.headers.get("content-type") || "";
-      if (!resp.ok || !ct.includes("text/html")) continue;
-      htmlText = await resp.text();
+      const contentLen = Number.parseInt(resp.headers.get("content-length") || "0", 10);
+      if (!resp.ok || !ct.includes("text/html") || contentLen > 2 * 1024 * 1024) continue;
+      htmlText = (await resp.text()).slice(0, 2 * 1024 * 1024);
     } catch {
       continue;
     }
@@ -305,7 +376,11 @@ export async function crawlLocalWebpageUrl(targetUrl, maxPages = 10, timeoutMs =
         const abs = new URL(href, current);
         abs.hash = "";
         const absStr = abs.toString();
-        if (abs.host === parsedRoot.host && !visited.has(absStr)) {
+        if (
+          abs.host === parsedRoot.host &&
+          isSafeHttpUrl(absStr, { allowLocalhost }) &&
+          !visited.has(absStr)
+        ) {
           queue.push(absStr);
         }
       } catch {

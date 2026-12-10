@@ -7,7 +7,12 @@ import { getConfig, paths } from "../config.js";
 import { displayNameFromScoped } from "../utils/projectScope.js";
 import { buildDependencyGraph } from "./dependencyAnalyzer.js";
 import { generateEmbeddingsBatch } from "./embeddings.js";
-import { crawlLocalWebpageUrl, extractDirectoryCorpus, SKIP_DIRS } from "./extractor.js";
+import {
+  crawlLocalWebpageUrl,
+  extractDirectoryCorpus,
+  isSafeHttpUrl,
+  SKIP_DIRS,
+} from "./extractor.js";
 import { trainLocalMlAndIndex } from "./localMl.js";
 import { saveRepoMetadata } from "../utils/repoMeta.js";
 import { VectorStore } from "./vectorStore.js";
@@ -195,17 +200,24 @@ export async function ingestRepository({
     };
   }
 
-  // 2. HTTP / localhost webpage crawl
+  // 2. HTTP / localhost webpage crawl (block private/loopback SSRF targets in cloud mode)
   if (
-    target.startsWith("http://localhost") ||
-    target.startsWith("http://127.0.0.1") ||
-    ((target.startsWith("http://") || target.startsWith("https://")) &&
-      !targetLower.includes("github.com") &&
-      !targetLower.endsWith(".git"))
+    targetLower.startsWith("http://") ||
+    targetLower.startsWith("https://")
   ) {
-    emitProgress(progressCb, "crawling", 25, `Crawling ${target}...`);
-    const chunks = await crawlLocalWebpageUrl(target, 15, 8000);
-    return ingestChunks(chunks, [], projectName, progressCb);
+    const looksLikeGitRepo = targetLower.includes("github.com") || targetLower.endsWith(".git");
+    if (!looksLikeGitRepo) {
+      if (!isSafeHttpUrl(target, { allowLocalhost: allowLocalWorkspace })) {
+        throw new IngestionValidationError(
+          "Private, loopback, or metadata URLs cannot be crawled in authenticated cloud mode."
+        );
+      }
+      emitProgress(progressCb, "crawling", 25, `Crawling ${target}...`);
+      const chunks = await crawlLocalWebpageUrl(target, 15, 8000, {
+        allowLocalhost: allowLocalWorkspace,
+      });
+      return ingestChunks(chunks, [], projectName, progressCb);
+    }
   }
 
   // 3. Local filesystem path (local mode only)
@@ -226,6 +238,18 @@ export async function ingestRepository({
       });
       return ingestChunks(corpus.chunks, corpus.files, projectName, progressCb);
     }
+  }
+
+  if (target.startsWith("-") || !/^(https?:\/\/|git@|ssh:\/\/)/i.test(target)) {
+    throw new IngestionValidationError("Unsupported or unsafe repository URL.");
+  }
+  if (
+    (targetLower.startsWith("http://") || targetLower.startsWith("https://")) &&
+    !isSafeHttpUrl(target, { allowLocalhost: allowLocalWorkspace })
+  ) {
+    throw new IngestionValidationError(
+      "Private, loopback, or metadata Git URLs are blocked in cloud mode."
+    );
   }
 
   // 4. Remote Git repository (fast GitHub archive first, shallow git clone fallback)
@@ -263,7 +287,7 @@ export async function ingestRepository({
     try {
       await execFileAsync(
         "git",
-        ["clone", "--depth", "1", "--single-branch", target, projectPath],
+        ["clone", "--depth", "1", "--single-branch", "--", target, projectPath],
         {
           env: gitEnv,
           timeout: 180000,

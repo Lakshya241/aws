@@ -4,7 +4,7 @@ import { getConfig } from "../config.js";
 import { resolveProjectRoots } from "../utils/projectScope.js";
 import { buildDependencyGraph, calculateImpactScore, loadDependencyMap } from "./dependencyAnalyzer.js";
 import { detectLanguages } from "./architectureAnalyzer.js";
-import { classifyFileCategory, detectSourceType, SKIP_DIRS } from "./extractor.js";
+import { classifyFileCategory, detectSourceType, SKIP_DIRS, SKIP_FILES, SKIP_SUFFIXES } from "./extractor.js";
 import { VectorStore } from "./vectorStore.js";
 
 function collectAllProjectFiles(roots) {
@@ -26,6 +26,10 @@ function collectAllProjectFiles(roots) {
             walk(path.join(dir, entry.name));
           }
         } else if (entry.isFile()) {
+          const lower = entry.name.toLowerCase();
+          if (SKIP_FILES.has(lower) || SKIP_SUFFIXES.some((s) => lower.endsWith(s))) {
+            continue;
+          }
           results.push({ fullPath: path.join(dir, entry.name), rootDir: root });
         }
       }

@@ -13,7 +13,9 @@ import { createApp } from "../src/app.js";
 import { setDataDir } from "../src/config.js";
 import { decryptSecret, encryptSecret, isMongoNetworkError } from "../src/services/authMongo.js";
 import { buildDependencyGraph, calculateImpactScore } from "../src/services/dependencyAnalyzer.js";
-import { buildGitEnv, downloadGitHubZipball, scrubSecret } from "../src/services/ingestion.js";
+import { isSafeHttpUrl } from "../src/services/extractor.js";
+import { buildGitEnv, downloadGitHubZipball, ingestRepository, scrubSecret } from "../src/services/ingestion.js";
+import { runSecurityAndHealthAudit } from "../src/services/securityScanner.js";
 
 describe("DevSense Node.js Backend Full Suite", () => {
   let tmpRoot;
@@ -453,5 +455,86 @@ describe("DevSense Node.js Backend Full Suite", () => {
       if (prevUri === undefined) delete process.env.MONGO_URI;
       else process.env.MONGO_URI = prevUri;
     }
+  });
+
+  it("enforces security headers, SSRF checks, webhook signatures, VM isolation & accurate scanner rules", async () => {
+    const healthRes = await fetch(`${baseUrl}/health`);
+    assert.equal(healthRes.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(healthRes.headers.get("x-frame-options"), "DENY");
+    assert.equal(healthRes.headers.get("x-powered-by"), null);
+
+    // Sandbox prototype escape & codegen must be blocked cleanly.
+    const sbEscape = await fetch(`${baseUrl}/sandbox/check`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: "this.constructor.constructor('return process')().exit(1);",
+        language: "javascript",
+      }),
+    });
+    const sbEscapeJson = await sbEscape.json();
+    assert.equal(sbEscapeJson.ok, false);
+
+    const sbConsoleEscape = await fetch(`${baseUrl}/sandbox/check`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code: "console.log.constructor('return process')().version;",
+        language: "javascript",
+      }),
+    });
+    const sbConsoleJson = await sbConsoleEscape.json();
+    assert.equal(sbConsoleJson.ok, false);
+
+    // Webhook secret must reject missing signature.
+    const prevSecret = process.env.GITHUB_WEBHOOK_SECRET;
+    process.env.GITHUB_WEBHOOK_SECRET = "super-secret-webhook";
+    try {
+      const missingSig = await fetch(`${baseUrl}/webhooks/github`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_name: "sample-proj" }),
+      });
+      assert.equal(missingSig.status, 401);
+    } finally {
+      if (prevSecret === undefined) delete process.env.GITHUB_WEBHOOK_SECRET;
+      else process.env.GITHUB_WEBHOOK_SECRET = prevSecret;
+    }
+
+    // SSRF & Git option injection protection in cloud mode.
+    assert.equal(isSafeHttpUrl("http://169.254.169.254/latest/meta-data/", { allowLocalhost: false }), false);
+    assert.equal(isSafeHttpUrl("http://127.0.0.1:5000", { allowLocalhost: false }), false);
+    assert.equal(isSafeHttpUrl("https://github.com/Lakshya241/aws", { allowLocalhost: false }), true);
+    await assert.rejects(
+      () =>
+        ingestRepository({
+          repoUrl: "http://169.254.169.254/latest/meta-data/",
+          projectName: "ssrf-test",
+          allowLocalWorkspace: false,
+        }),
+      /blocked|metadata|cannot be crawled/i
+    );
+    await assert.rejects(
+      () =>
+        ingestRepository({
+          repoUrl: "--upload-pack=id https://github.com/a/b",
+          projectName: "git-inj-test",
+          allowLocalWorkspace: false,
+        }),
+      /Unsupported|unsafe/i
+    );
+
+    // Scanner catches direct eval() while ignoring PyTorch model.eval().
+    const scanRepo = path.join(tmpRoot, "data", "repos", "scan-check-proj");
+    fs.mkdirSync(scanRepo, { recursive: true });
+    fs.writeFileSync(path.join(scanRepo, "safe_torch.py"), "model.eval()\n", "utf8");
+    fs.writeFileSync(path.join(scanRepo, "unsafe.js"), "eval(userInput);\n", "utf8");
+    const audit = runSecurityAndHealthAudit({
+      storageProject: "scan-check-proj",
+      displayProject: "scan-check-proj",
+    });
+    const evalFindings = audit.findings.filter((f) => f.rule_id === "eval_exec");
+    assert.equal(evalFindings.length, 1);
+    assert.equal(evalFindings[0].file, "unsafe.js");
   });
 });

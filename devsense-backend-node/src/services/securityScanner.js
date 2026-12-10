@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveProjectRoots } from "../utils/projectScope.js";
 import { buildRichFileGraph } from "./fileExplorer.js";
-import { ALLOWED_EXTENSIONS, SKIP_DIRS, SKIP_SUFFIXES } from "./extractor.js";
+import { ALLOWED_EXTENSIONS, SKIP_DIRS, SKIP_FILES, SKIP_SUFFIXES } from "./extractor.js";
 
 const SECRET_RULES = [
   {
@@ -40,7 +40,7 @@ const VULN_RULES = [
     id: "eval_exec",
     title: "Dynamic Code Execution (`eval` / `new Function`)",
     severity: "high",
-    regex: /\b(?:eval|new Function)\s*\(/,
+    regex: /(?:^|[^.$\w])eval\s*\(|(?:window|global|globalThis)\s*\.\s*eval\s*\(|\bnew\s+Function\s*\(/,
     remediation: "Replace dynamic code evaluation with structured parsers or explicit dispatch maps.",
   },
   {
@@ -90,6 +90,7 @@ function walkFiles(rootDir, maxFiles = 300) {
         if (!SKIP_DIRS.has(entry.name) && !entry.name.startsWith(".")) walk(fullPath);
       } else if (entry.isFile()) {
         const lower = entry.name.toLowerCase();
+        if (SKIP_FILES.has(lower)) continue;
         if (SKIP_SUFFIXES.some((s) => lower.endsWith(s))) continue;
         if (ALLOWED_EXTENSIONS.has(path.extname(lower))) {
           collected.push({ fullPath, relPath: path.relative(rootDir, fullPath).replace(/\\/g, "/") });
@@ -138,12 +139,22 @@ export function runSecurityAndHealthAudit({
       }
 
       const lines = content.split(/\r?\n/);
-      const isTestFile = file.relPath.toLowerCase().includes("test");
-      const rules = isTestFile ? VULN_RULES : [...SECRET_RULES, ...VULN_RULES];
+      const relLower = file.relPath.toLowerCase();
+      const isTestFile =
+        /(?:^|\/)(?:tests?|__tests__)\//.test(relLower) || /\.test\.[a-z]+$/.test(relLower);
+      if (isTestFile) continue;
 
       for (let i = 0; i < lines.length; i++) {
         const lineText = lines[i];
-        if (!lineText.trim()) continue;
+        const trimmed = lineText.trim();
+        if (!trimmed) continue;
+
+        const isCommentOnly =
+          trimmed.startsWith("//") ||
+          trimmed.startsWith("#") ||
+          trimmed.startsWith("/*") ||
+          trimmed.startsWith("*");
+        const rules = isCommentOnly ? SECRET_RULES : [...SECRET_RULES, ...VULN_RULES];
         for (const rule of rules) {
           if (rule.regex.test(lineText)) {
             findings.push({
@@ -192,7 +203,9 @@ export function runSecurityAndHealthAudit({
     });
   }
 
-  const godFiles = fileGraph.nodes.filter((n) => n.impact_score >= 6 || n.lines >= 500);
+  const godFiles = fileGraph.nodes.filter(
+    (n) => !SKIP_FILES.has(String(n.name || "").toLowerCase()) && (n.impact_score >= 6 || n.lines >= 500)
+  );
   for (const gf of godFiles.slice(0, 6)) {
     findings.push({
       id: `godfile-${gf.id}`,

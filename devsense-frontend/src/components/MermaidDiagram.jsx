@@ -1,11 +1,75 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import mermaid from "mermaid";
 import { Download } from "lucide-react";
 
 let mermaidInitialized = false;
 
+const BLOCKED_SVG_TAGS = new Set([
+  "script",
+  "iframe",
+  "object",
+  "embed",
+  "audio",
+  "video",
+  "form",
+  "input",
+  "button",
+  "link",
+  "meta",
+  "base",
+]);
+
+function isUnsafeUri(value) {
+  const normalized = String(value || "")
+    .replace(/\s+/g, "")
+    .toLowerCase();
+  return (
+    normalized.startsWith("javascript:") ||
+    normalized.startsWith("vbscript:") ||
+    normalized.startsWith("data:text/html")
+  );
+}
+
+/**
+ * Parse and sanitize Mermaid-generated SVG DOM before mounting it safely via DOM refs.
+ */
+function parseSanitizedSvg(rawSvg) {
+  if (!rawSvg || typeof DOMParser === "undefined") return null;
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(String(rawSvg), "image/svg+xml");
+  const root = doc.documentElement;
+  if (!root || root.tagName.toLowerCase() !== "svg" || root.querySelector("parsererror")) {
+    return null;
+  }
+
+  for (const el of Array.from(root.querySelectorAll("*"))) {
+    if (BLOCKED_SVG_TAGS.has(el.tagName.toLowerCase())) {
+      el.remove();
+      continue;
+    }
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (
+        name.startsWith("on") ||
+        name === "srcdoc" ||
+        ((name === "href" || name === "xlink:href" || name === "src") && isUnsafeUri(attr.value))
+      ) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  }
+
+  for (const attr of Array.from(root.attributes)) {
+    if (attr.name.toLowerCase().startsWith("on")) {
+      root.removeAttribute(attr.name);
+    }
+  }
+  return root;
+}
+
 export default function MermaidDiagram({ chart = "", title = "Architecture Diagram" }) {
   const renderId = useId().replace(/:/g, "_");
+  const svgContainerRef = useRef(null);
   const [svgMarkup, setSvgMarkup] = useState("");
   const [renderError, setRenderError] = useState("");
 
@@ -19,6 +83,7 @@ export default function MermaidDiagram({ chart = "", title = "Architecture Diagr
     if (!mermaidInitialized) {
       mermaid.initialize({
         startOnLoad: false,
+        securityLevel: "strict",
         theme: "base",
         themeVariables: {
           primaryColor: "#e0f2fe",
@@ -36,9 +101,18 @@ export default function MermaidDiagram({ chart = "", title = "Architecture Diagr
     mermaid
       .render(`devsense_mermaid_${renderId}`, raw)
       .then(({ svg }) => {
-        if (active) {
-          setSvgMarkup(svg);
-          setRenderError("");
+        if (!active) return;
+        const sanitizedRoot = parseSanitizedSvg(svg);
+        if (!sanitizedRoot) {
+          setRenderError("Could not sanitize Mermaid SVG output");
+          setSvgMarkup("");
+          return;
+        }
+        const serialized = new XMLSerializer().serializeToString(sanitizedRoot);
+        setSvgMarkup(serialized);
+        setRenderError("");
+        if (svgContainerRef.current) {
+          svgContainerRef.current.replaceChildren(document.importNode(sanitizedRoot, true));
         }
       })
       .catch((err) => {
@@ -52,6 +126,19 @@ export default function MermaidDiagram({ chart = "", title = "Architecture Diagr
       active = false;
     };
   }, [chart, renderId]);
+
+  useEffect(() => {
+    const container = svgContainerRef.current;
+    if (!container) return;
+    if (!svgMarkup) {
+      container.replaceChildren();
+      return;
+    }
+    const sanitizedRoot = parseSanitizedSvg(svgMarkup);
+    if (sanitizedRoot) {
+      container.replaceChildren(document.importNode(sanitizedRoot, true));
+    }
+  }, [svgMarkup]);
 
   const handleDownloadSvg = () => {
     if (!svgMarkup) return;
@@ -92,9 +179,8 @@ export default function MermaidDiagram({ chart = "", title = "Architecture Diagr
         </pre>
       ) : svgMarkup ? (
         <div
+          ref={svgContainerRef}
           className="overflow-x-auto flex justify-center py-2"
-          // Safe local mermaid SVG generated from repository structure
-          dangerouslySetInnerHTML={{ __html: svgMarkup }}
         />
       ) : (
         <div className="text-xs text-slate-500 animate-pulse py-4 text-center">

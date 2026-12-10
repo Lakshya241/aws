@@ -1,10 +1,10 @@
 """Ensemble local ML classifier (with online RL updates) and RL-weighted hybrid retriever."""
 import json
-import pickle
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from scipy import sparse
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression, SGDClassifier
 from sklearn.metrics import accuracy_score
@@ -16,14 +16,142 @@ from app.config import DEFAULT_PROJECT_NAME, MODELS_DIR, REPOS_DIR
 from app.dataset_builder import build_full_dataset
 from app.dependency_analyzer import build_dependency_graph
 from app.embeddings import generate_embeddings_batch
-from app.rl_engine import get_chunk_q_bonus, load_rl_state, select_retrieval_policy
+from app.rl_engine import (
+    get_chunk_q_bonus,
+    load_rl_state,
+    register_intent_updater,
+    select_retrieval_policy,
+)
 from app.vector_store import VectorStore
 
-INTENT_MODEL_PATH = MODELS_DIR / "intent_model.pkl"
-TFIDF_INDEX_PATH = MODELS_DIR / "tfidf_index.pkl"
+INTENT_MODEL_PATH = MODELS_DIR / "intent_model.json"
+INTENT_WEIGHTS_PATH = MODELS_DIR / "intent_weights.npz"
+TFIDF_INDEX_PATH = MODELS_DIR / "tfidf_index.json"
+TFIDF_MATRIX_PATH = MODELS_DIR / "tfidf_matrix.npz"
 TRAINING_REPORT_PATH = MODELS_DIR / "training_report.json"
 
 _MODEL_CACHE: Optional[Dict] = None
+
+
+def _restore_tfidf_vectorizer(params: Dict, vocabulary: Dict, idf_arr: np.ndarray) -> TfidfVectorizer:
+    """Reconstruct a fitted TfidfVectorizer cleanly from JSON vocabulary + NumPy IDF weights."""
+    vec_params = dict(params or {})
+    if "ngram_range" in vec_params and isinstance(vec_params["ngram_range"], list):
+        vec_params["ngram_range"] = tuple(vec_params["ngram_range"])
+    vec = TfidfVectorizer(**vec_params)
+    vec.vocabulary_ = {str(k): int(v) for k, v in (vocabulary or {}).items()}
+    vec.idf_ = np.asarray(idf_arr, dtype=np.float64)
+    return vec
+
+
+def _save_intent_bundle(bundle: Dict) -> None:
+    """Persist intent FeatureUnion + LogReg + SGD weights using safe JSON + NPZ (no pickle)."""
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    word_vec = bundle["vectorizer"].transformer_list[0][1]
+    char_vec = bundle["vectorizer"].transformer_list[1][1]
+    lr = bundle["lr_classifier"]
+    sgd = bundle["sgd_classifier"]
+
+    meta = {
+        "classes": [str(c) for c in bundle.get("classes", [])],
+        "word_vocab": {str(k): int(v) for k, v in (word_vec.vocabulary_ or {}).items()},
+        "char_vocab": {str(k): int(v) for k, v in (char_vec.vocabulary_ or {}).items()},
+        "sgd_t": float(getattr(sgd, "t_", 1.0)),
+    }
+    INTENT_MODEL_PATH.write_text(json.dumps(meta), encoding="utf-8")
+    np.savez_compressed(
+        INTENT_WEIGHTS_PATH,
+        word_idf=np.asarray(word_vec.idf_, dtype=np.float64),
+        char_idf=np.asarray(char_vec.idf_, dtype=np.float64),
+        lr_coef=np.asarray(lr.coef_, dtype=np.float64),
+        lr_intercept=np.asarray(lr.intercept_, dtype=np.float64),
+        sgd_coef=np.asarray(sgd.coef_, dtype=np.float64),
+        sgd_intercept=np.asarray(sgd.intercept_, dtype=np.float64),
+    )
+
+
+def _load_intent_bundle() -> Optional[Dict]:
+    """Load saved intent classifiers from JSON + NPZ with allow_pickle=False."""
+    if not INTENT_MODEL_PATH.exists() or not INTENT_WEIGHTS_PATH.exists():
+        return None
+    meta = json.loads(INTENT_MODEL_PATH.read_text(encoding="utf-8"))
+    classes = [str(c) for c in meta.get("classes", [])]
+    if not classes:
+        return None
+
+    with np.load(INTENT_WEIGHTS_PATH, allow_pickle=False) as weights:
+        word_vec = _restore_tfidf_vectorizer(
+            {"ngram_range": (1, 2), "max_features": 12000, "sublinear_tf": True, "stop_words": "english"},
+            meta.get("word_vocab", {}),
+            weights["word_idf"],
+        )
+        char_vec = _restore_tfidf_vectorizer(
+            {"analyzer": "char_wb", "ngram_range": (3, 5), "max_features": 12000, "sublinear_tf": True},
+            meta.get("char_vocab", {}),
+            weights["char_idf"],
+        )
+        vectorizer = FeatureUnion([("word", word_vec), ("char", char_vec)])
+
+        classes_arr = np.array(classes)
+        lr = LogisticRegression(max_iter=1000, class_weight="balanced")
+        lr.classes_ = classes_arr
+        lr.coef_ = np.array(weights["lr_coef"], dtype=np.float64)
+        lr.intercept_ = np.array(weights["lr_intercept"], dtype=np.float64)
+
+        sgd = SGDClassifier(loss="log_loss", max_iter=1000, random_state=42)
+        sgd.classes_ = classes_arr
+        sgd.coef_ = np.array(weights["sgd_coef"], dtype=np.float64)
+        sgd.intercept_ = np.array(weights["sgd_intercept"], dtype=np.float64)
+        sgd.t_ = float(meta.get("sgd_t", 1.0))
+
+    return {
+        "vectorizer": vectorizer,
+        "lr_classifier": lr,
+        "sgd_classifier": sgd,
+        "classes": classes,
+    }
+
+
+def _save_tfidf_bundle(project_name: str, vectorizer: TfidfVectorizer, matrix) -> None:
+    """Persist retrieval TF-IDF vocabulary & sparse CSR matrix without pickle."""
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    csr = matrix.tocsr()
+    meta = {
+        "project_name": project_name,
+        "vocabulary": {str(k): int(v) for k, v in (vectorizer.vocabulary_ or {}).items()},
+        "shape": [int(csr.shape[0]), int(csr.shape[1])],
+    }
+    TFIDF_INDEX_PATH.write_text(json.dumps(meta), encoding="utf-8")
+    np.savez_compressed(
+        TFIDF_MATRIX_PATH,
+        idf=np.asarray(vectorizer.idf_, dtype=np.float64),
+        data=np.asarray(csr.data, dtype=np.float64),
+        indices=np.asarray(csr.indices, dtype=np.int32),
+        indptr=np.asarray(csr.indptr, dtype=np.int32),
+    )
+
+
+def _load_tfidf_bundle() -> Optional[Dict]:
+    """Load saved retrieval TF-IDF matrix using JSON + NPZ (allow_pickle=False)."""
+    if not TFIDF_INDEX_PATH.exists() or not TFIDF_MATRIX_PATH.exists():
+        return None
+    meta = json.loads(TFIDF_INDEX_PATH.read_text(encoding="utf-8"))
+    with np.load(TFIDF_MATRIX_PATH, allow_pickle=False) as arrays:
+        vec = _restore_tfidf_vectorizer(
+            {"ngram_range": (1, 2), "max_features": 15000, "sublinear_tf": True},
+            meta.get("vocabulary", {}),
+            arrays["idf"],
+        )
+        shape = tuple(int(x) for x in meta.get("shape", [0, 0]))
+        matrix = sparse.csr_matrix(
+            (arrays["data"], arrays["indices"], arrays["indptr"]),
+            shape=shape,
+        )
+    return {
+        "project_name": meta.get("project_name"),
+        "vectorizer": vec,
+        "matrix": matrix,
+    }
 
 
 def _build_feature_extractor() -> FeatureUnion:
@@ -105,16 +233,14 @@ def train_local_ml_and_index(
     sgd_clf = SGDClassifier(loss="log_loss", max_iter=1000, random_state=42)
     sgd_clf.fit(x_all, labels, sample_weight=sample_weights)
 
-    with open(INTENT_MODEL_PATH, "wb") as f:
-        pickle.dump(
-            {
-                "vectorizer": feature_union,
-                "lr_classifier": lr_clf,
-                "sgd_classifier": sgd_clf,
-                "classes": lr_clf.classes_.tolist(),
-            },
-            f,
-        )
+    _save_intent_bundle(
+        {
+            "vectorizer": feature_union,
+            "lr_classifier": lr_clf,
+            "sgd_classifier": sgd_clf,
+            "classes": lr_clf.classes_.tolist(),
+        }
+    )
 
     # 2. Build TF-IDF corpus matrix for hybrid retrieval.
     chunk_texts = [
@@ -127,15 +253,7 @@ def train_local_ml_and_index(
         sublinear_tf=True,
     )
     tfidf_matrix = retrieval_vectorizer.fit_transform(chunk_texts)
-    with open(TFIDF_INDEX_PATH, "wb") as f:
-        pickle.dump(
-            {
-                "project_name": project_name,
-                "vectorizer": retrieval_vectorizer,
-                "matrix": tfidf_matrix,
-            },
-            f,
-        )
+    _save_tfidf_bundle(project_name, retrieval_vectorizer, tfidf_matrix)
 
     # 3. Compute dense local embeddings and save FAISS index.
     # Never overwrite an ingested external Git repository's index with local DevSense chunks.
@@ -185,22 +303,16 @@ def train_local_ml_and_index(
 
 
 def _load_trained_models() -> Optional[Dict]:
-    """Load trained ensemble intent & TF-IDF models from disk with in-memory caching."""
+    """Load trained ensemble intent & TF-IDF models safely from JSON/NPZ with in-memory caching."""
     global _MODEL_CACHE
     if _MODEL_CACHE is not None:
         return _MODEL_CACHE
 
-    if not INTENT_MODEL_PATH.exists():
+    intent_bundle = _load_intent_bundle()
+    if not intent_bundle:
         return None
 
-    with open(INTENT_MODEL_PATH, "rb") as f:
-        intent_bundle = pickle.load(f)
-
-    tfidf_bundle = None
-    if TFIDF_INDEX_PATH.exists():
-        with open(TFIDF_INDEX_PATH, "rb") as f:
-            tfidf_bundle = pickle.load(f)
-
+    tfidf_bundle = _load_tfidf_bundle()
     _MODEL_CACHE = {"intent": intent_bundle, "tfidf": tfidf_bundle}
     return _MODEL_CACHE
 
@@ -229,9 +341,11 @@ def online_update_intent_classifier(
     else:
         sgd.partial_fit(vec, [target_intent], classes=classes, sample_weight=[sample_weight])
 
-    with open(INTENT_MODEL_PATH, "wb") as f:
-        pickle.dump(bundle, f)
+    _save_intent_bundle(bundle)
     return True
+
+
+register_intent_updater(online_update_intent_classifier)
 
 
 def predict_query_intent(query: str) -> Tuple[str, float]:

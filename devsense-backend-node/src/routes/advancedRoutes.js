@@ -454,6 +454,10 @@ router.post("/sandbox/check", (req, res) => {
   const code = String(body.code || "");
   const language = String(body.language || "javascript").toLowerCase();
 
+  if (code.length > 20000) {
+    return res.status(400).json({ detail: "Sandbox snippet exceeds 20 KB size limit." });
+  }
+
   const logs = [];
   const start = Date.now();
   try {
@@ -467,33 +471,40 @@ router.post("/sandbox/check", (req, res) => {
     }
 
     if (["javascript", "js"].includes(language)) {
-      // Syntax validation + sandboxed expression execution (no fs/process/require access).
-      const sandboxLogs = [];
-      const context = vm.createContext({
-        console: {
-          log: (...args) => {
-            sandboxLogs.push(
-              args.map((a) => (typeof a === "object" ? JSON.stringify(a) : String(a))).join(" ")
-            );
-          },
-          warn: (...args) => {
-            sandboxLogs.push("[WARN] " + args.join(" "));
-          },
-          error: (...args) => {
-            sandboxLogs.push("[ERROR] " + args.join(" "));
-          },
-        },
-        Math,
-        Date,
-        JSON,
+      // Isolated VM realm with dynamic codegen disabled and zero host object references.
+      const context = vm.createContext(Object.create(null), {
+        name: "devsense-sandbox",
+        codeGeneration: { strings: false, wasm: false },
       });
-      const script = new vm.Script(code, { filename: body.filename || "sandbox.js" });
+      vm.runInContext(
+        `
+        const __logs = [];
+        const __fmt = (a) => {
+          if (typeof a === "object" && a !== null) {
+            try { return JSON.stringify(a); } catch { return String(a); }
+          }
+          return String(a);
+        };
+        const console = Object.freeze({
+          log: (...args) => { if (__logs.length < 100) __logs.push(args.map(__fmt).join(" ")); },
+          warn: (...args) => { if (__logs.length < 100) __logs.push("[WARN] " + args.map(__fmt).join(" ")); },
+          error: (...args) => { if (__logs.length < 100) __logs.push("[ERROR] " + args.map(__fmt).join(" ")); },
+        });
+        `,
+        context,
+        { timeout: 100 }
+      );
+      const script = new vm.Script(code, { filename: String(body.filename || "sandbox.js").slice(0, 64) });
       const value = script.runInContext(context, { timeout: 500 });
-      if (value !== undefined) sandboxLogs.push(`Return: ${typeof value === "object" ? JSON.stringify(value) : String(value)}`);
+      const rawLogsJson = vm.runInContext("JSON.stringify(__logs)", context, { timeout: 100 });
+      const parsedLogs = JSON.parse(rawLogsJson || "[]");
+      if (value !== undefined) {
+        parsedLogs.push(`Return: ${typeof value === "object" ? JSON.stringify(value) : String(value)}`);
+      }
       return res.json({
         ok: true,
         runtime_ms: Date.now() - start,
-        output: sandboxLogs.join("\n") || "Executed cleanly with zero syntax or runtime errors.",
+        output: parsedLogs.join("\n") || "Executed cleanly with zero syntax or runtime errors.",
       });
     }
 
@@ -519,11 +530,13 @@ router.post("/webhooks/github", async (req, res) => {
   const sigHeader = String(req.headers["x-hub-signature-256"] || "");
   const payloadStr = JSON.stringify(req.body || {});
 
-  if (secret && sigHeader) {
+  if (secret) {
     const expected =
       "sha256=" + crypto.createHmac("sha256", secret).update(payloadStr).digest("hex");
-    if (sigHeader !== expected) {
-      return res.status(401).json({ detail: "Invalid GitHub webhook signature" });
+    const sigBuf = Buffer.from(sigHeader, "utf8");
+    const expBuf = Buffer.from(expected, "utf8");
+    if (!sigHeader || sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return res.status(401).json({ detail: "Invalid or missing GitHub webhook signature" });
     }
   }
 

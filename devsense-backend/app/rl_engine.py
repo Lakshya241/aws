@@ -18,6 +18,14 @@ CORRECTIONS_META_PATH = RL_DIR / "corrections.json"
 CORRECTIONS_INDEX_PATH = RL_DIR / "corrections.index"
 EPISODES_CACHE_PATH = RL_DIR / "recent_episodes.json"
 
+_INTENT_UPDATER = None
+
+
+def register_intent_updater(updater_fn) -> None:
+    """Register an online classifier update hook to avoid circular imports."""
+    global _INTENT_UPDATER
+    _INTENT_UPDATER = updater_fn
+
 # Contextual Bandit retrieval weighting policies.
 POLICIES: Dict[str, Dict[str, float]] = {
     "balanced": {"dense": 0.50, "tfidf": 0.40, "intent": 0.10, "summary": 0.08},
@@ -352,10 +360,8 @@ def record_rl_feedback(
     # Trigger immediate online update on the ML intent classifier when intent is confirmed/corrected.
     online_updated = False
     target_intent = correct_intent or (eff_intent if bounded_reward > 0 else None)
-    if target_intent and eff_query:
-        from app.local_ml import online_update_intent_classifier
-
-        online_updated = online_update_intent_classifier(
+    if target_intent and eff_query and _INTENT_UPDATER is not None:
+        online_updated = _INTENT_UPDATER(
             query=eff_query,
             target_intent=target_intent,
             sample_weight=3.0 if bounded_reward < 0 else 1.5,

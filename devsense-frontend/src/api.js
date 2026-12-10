@@ -15,13 +15,18 @@ export function resolveInitialApiBaseUrl() {
   } catch {
     // Storage unavailable.
   }
-  if (import.meta.env.VITE_API_URL) {
-    return import.meta.env.VITE_API_URL;
+  const configuredApiUrl = String(
+    import.meta.env.Backend || import.meta.env.VITE_API_URL || ""
+  )
+    .trim()
+    .replace(/\/+$/, "");
+  if (configuredApiUrl) {
+    return configuredApiUrl;
   }
   if (typeof window !== "undefined" && ["localhost", "127.0.0.1"].includes(window.location.hostname)) {
     return "/api";
   }
-  return import.meta.env.DEV ? "/api" : "https://aws-4qm6.onrender.com";
+  return import.meta.env.DEV ? "/api" : "https://aws-yb3k.onrender.com";
 }
 
 export let API_BASE_URL = resolveInitialApiBaseUrl();

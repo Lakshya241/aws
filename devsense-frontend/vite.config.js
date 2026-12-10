@@ -8,6 +8,7 @@ const nodeBackendTarget =
 
 // https://vite.dev/config/
 export default defineConfig({
+  envPrefix: ["VITE_", "Backend"],
   plugins: [react()],
   server: {
     proxy: {

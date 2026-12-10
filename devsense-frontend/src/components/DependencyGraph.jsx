@@ -1,293 +1,280 @@
-import { useEffect, useRef, useState } from 'react';
-import * as d3 from 'd3';
+import { useEffect, useRef, useState } from "react";
+import * as d3 from "d3";
+import { Eye, Layers, ShieldAlert } from "lucide-react";
+import { getFileGraph, impactAnalysis } from "../api";
 
-export default function DependencyGraph({ dependencies }) {
+export default function DependencyGraph({ dependencies, projectName, onOpenFile }) {
   const svgRef = useRef();
+  const [graphMode, setGraphMode] = useState("files");
   const [selectedNode, setSelectedNode] = useState(null);
+  const [fileGraph, setFileGraph] = useState(null);
+  const [impactInfo, setImpactInfo] = useState(null);
 
   useEffect(() => {
-    if (!dependencies || dependencies.packages.length === 0) return;
+    if (!projectName) return undefined;
+    let active = true;
+    getFileGraph({ project_name: projectName })
+      .then((res) => {
+        if (active) setFileGraph(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [projectName]);
 
-    // Clear previous graph
-    d3.select(svgRef.current).selectAll("*").remove();
+  const effectiveMode =
+    graphMode === "files" && fileGraph?.nodes?.length > 0 ? "files" : "packages";
 
-    const width = 900;
-    const height = 700;
+  useEffect(() => {
+    const svgEl = svgRef.current;
+    if (!svgEl) return undefined;
 
-    const svg = d3.select(svgRef.current)
-      .attr("width", width)
-      .attr("height", height)
-      .attr("viewBox", [0, 0, width, height])
-      .style("background", "linear-gradient(135deg, #1e293b 0%, #0f172a 100%)");
+    let nodes = [];
+    let links = [];
 
-    // Create nodes with more variety
-    const nodes = dependencies.packages.slice(0, 20).map((pkg) => ({
-      id: pkg.name,
-      group: pkg.type === 'production' ? 1 : 2,
-      size: Math.random() * 15 + 15, // Random size for visual interest
-      ...pkg
-    }));
-
-    // Create realistic dependency links
-    const links = [];
-    
-    // Main package (first one) connects to several others
-    for (let i = 1; i < Math.min(nodes.length, 6); i++) {
-      links.push({
-        source: nodes[0].id,
-        target: nodes[i].id,
-        strength: 1
-      });
-    }
-
-    // Create interconnected web
-    for (let i = 1; i < nodes.length; i++) {
-      // Each package connects to 1-3 random others
-      const numConnections = Math.floor(Math.random() * 3) + 1;
-      for (let j = 0; j < numConnections; j++) {
-        const targetIndex = Math.floor(Math.random() * nodes.length);
-        if (targetIndex !== i && !links.some(l => 
-          (l.source === nodes[i].id && l.target === nodes[targetIndex].id) ||
-          (l.target === nodes[i].id && l.source === nodes[targetIndex].id)
-        )) {
-          links.push({
-            source: nodes[i].id,
-            target: nodes[targetIndex].id,
-            strength: Math.random() * 0.5 + 0.5
-          });
+    if (effectiveMode === "files" && fileGraph?.nodes?.length > 0) {
+      const topFiles = [...fileGraph.nodes]
+        .sort((a, b) => b.impact_score - a.impact_score || b.lines - a.lines)
+        .slice(0, 32);
+      const idSet = new Set(topFiles.map((n) => n.id));
+      nodes = topFiles.map((n) => ({
+        id: n.id,
+        label: n.name,
+        fullPath: n.id,
+        group: n.risk_level === "high" || n.risk_level === "medium" ? 2 : 1,
+        size: 13 + Math.min(14, n.impact_score * 2.5),
+        version: `${n.lines} lines • impact ${n.impact_score}`,
+        type: n.language,
+        risk: n.risk_level,
+      }));
+      links = (fileGraph.edges || [])
+        .filter((e) => idSet.has(e.source) && idSet.has(e.target))
+        .slice(0, 60)
+        .map((e) => ({ source: e.source, target: e.target, strength: 0.75 }));
+    } else if (dependencies?.packages?.length > 0) {
+      nodes = dependencies.packages.slice(0, 22).map((pkg, index) => ({
+        id: `${pkg.name}-${index}`,
+        label: pkg.name,
+        group: pkg.type === "production" ? 1 : 2,
+        size: 15 + (index % 4) * 4,
+        ...pkg,
+      }));
+      for (let i = 1; i < Math.min(nodes.length, 7); i++) {
+        links.push({ source: nodes[0].id, target: nodes[i].id, strength: 0.9 });
+      }
+      for (let i = 1; i < nodes.length; i++) {
+        const next = (i + 3) % nodes.length;
+        if (next !== i) {
+          links.push({ source: nodes[i].id, target: nodes[next].id, strength: 0.65 });
         }
       }
     }
 
-    // Enhanced force simulation with stronger physics
-    const simulation = d3.forceSimulation(nodes)
-      .force("link", d3.forceLink(links)
-        .id(d => d.id)
-        .distance(d => 120 / d.strength)
-        .strength(d => d.strength))
-      .force("charge", d3.forceManyBody()
-        .strength(-400)
-        .distanceMax(300))
+    d3.select(svgEl).selectAll("*").remove();
+    if (nodes.length === 0) return undefined;
+
+    const width = 900;
+    const height = 500;
+    const svg = d3
+      .select(svgEl)
+      .attr("width", "100%")
+      .attr("height", height)
+      .attr("viewBox", [0, 0, width, height])
+      .style("background", "linear-gradient(135deg, #f8fafc 0%, #eef2ff 100%)");
+
+    const simulation = d3
+      .forceSimulation(nodes)
+      .force(
+        "link",
+        d3
+          .forceLink(links)
+          .id((d) => d.id)
+          .distance((d) => 115 / d.strength)
+          .strength((d) => d.strength)
+      )
+      .force("charge", d3.forceManyBody().strength(-330).distanceMax(280))
       .force("center", d3.forceCenter(width / 2, height / 2))
-      .force("collision", d3.forceCollide()
-        .radius(d => d.size + 10)
-        .strength(0.8))
-      .force("x", d3.forceX(width / 2).strength(0.05))
-      .force("y", d3.forceY(height / 2).strength(0.05))
-      .alphaDecay(0.01); // Slower decay for smoother movement
+      .force("collision", d3.forceCollide().radius((d) => d.size + 14).strength(0.85))
+      .alphaDecay(0.025);
 
-    // Add glow filter
-    const defs = svg.append("defs");
-    const filter = defs.append("filter")
-      .attr("id", "glow");
-    filter.append("feGaussianBlur")
-      .attr("stdDeviation", "3")
-      .attr("result", "coloredBlur");
-    const feMerge = filter.append("feMerge");
-    feMerge.append("feMergeNode").attr("in", "coloredBlur");
-    feMerge.append("feMergeNode").attr("in", "SourceGraphic");
-
-    // Add links with gradient
-    const link = svg.append("g")
+    const link = svg
+      .append("g")
       .selectAll("line")
       .data(links)
       .join("line")
-      .attr("stroke", "#4b5563")
-      .attr("stroke-opacity", 0.4)
-      .attr("stroke-width", d => d.strength * 3)
+      .attr("stroke", "#94a3b8")
+      .attr("stroke-opacity", 0.45)
+      .attr("stroke-width", (d) => d.strength * 2.4)
       .style("pointer-events", "none");
 
-    // Add node groups
-    const node = svg.append("g")
+    const drag = (sim) => {
+      return d3
+        .drag()
+        .on("start", (event, d) => {
+          if (!event.active) sim.alphaTarget(0.3).restart();
+          d.fx = d.x;
+          d.fy = d.y;
+        })
+        .on("drag", (event, d) => {
+          d.fx = event.x;
+          d.fy = event.y;
+        })
+        .on("end", (event, d) => {
+          if (!event.active) sim.alphaTarget(0);
+          d.fx = null;
+          d.fy = null;
+        });
+    };
+
+    const node = svg
+      .append("g")
       .selectAll("g")
       .data(nodes)
       .join("g")
-      .style("cursor", "grab")
+      .style("cursor", "pointer")
       .call(drag(simulation));
 
-    // Add outer glow circle
-    node.append("circle")
-      .attr("r", d => d.size + 5)
-      .attr("fill", d => d.group === 1 ? "#3b82f620" : "#10b98120")
-      .attr("filter", "url(#glow)");
+    node
+      .append("circle")
+      .attr("r", (d) => d.size + 5)
+      .attr("fill", (d) => (d.group === 1 ? "rgba(56, 189, 248, 0.22)" : "rgba(244, 63, 94, 0.2)"));
 
-    // Add main circle with gradient
-    node.append("circle")
-      .attr("r", d => d.size)
-      .attr("fill", d => d.group === 1 ? "#3b82f6" : "#10b981")
-      .attr("stroke", "#fff")
+    node
+      .append("circle")
+      .attr("r", (d) => d.size)
+      .attr("fill", (d) => (d.group === 1 ? "#bae6fd" : effectiveMode === "files" ? "#fecdd3" : "#a7f3d0"))
+      .attr("stroke", (d) => (d.group === 1 ? "#0284c7" : effectiveMode === "files" ? "#e11d48" : "#059669"))
       .attr("stroke-width", 2)
-      .style("filter", "drop-shadow(0 0 8px rgba(59, 130, 246, 0.5))")
-      .on("mouseenter", function(_, d) {
-        d3.select(this)
-          .transition()
-          .duration(200)
-          .attr("r", d.size * 1.3)
-          .attr("stroke-width", 3);
-        
+      .on("click", async (_, d) => {
         setSelectedNode(d);
-        
-        // Highlight connected links
-        link.style("stroke-opacity", l => 
-          (l.source.id === d.id || l.target.id === d.id) ? 0.8 : 0.2
-        ).style("stroke", l =>
-          (l.source.id === d.id || l.target.id === d.id) ? "#60a5fa" : "#4b5563"
-        );
+        if (effectiveMode === "files" && d.fullPath && projectName) {
+          try {
+            const impact = await impactAnalysis({ file_path: d.fullPath, project_name: projectName });
+            setImpactInfo(impact);
+          } catch {
+            setImpactInfo(null);
+          }
+        }
       })
-      .on("mouseleave", function(_, d) {
-        d3.select(this)
-          .transition()
-          .duration(200)
-          .attr("r", d.size)
-          .attr("stroke-width", 2);
-        
-        setSelectedNode(null);
-        
-        // Reset links
-        link.style("stroke-opacity", 0.4)
-          .style("stroke", "#4b5563");
+      .on("mouseenter", function (_, d) {
+        d3.select(this).transition().duration(160).attr("r", d.size * 1.2).attr("stroke-width", 3);
+        link
+          .style("stroke-opacity", (l) => (l.source.id === d.id || l.target.id === d.id ? 0.9 : 0.2))
+          .style("stroke", (l) => (l.source.id === d.id || l.target.id === d.id ? "#4f46e5" : "#94a3b8"));
+      })
+      .on("mouseleave", function (_, d) {
+        d3.select(this).transition().duration(160).attr("r", d.size).attr("stroke-width", 2);
+        link.style("stroke-opacity", 0.45).style("stroke", "#94a3b8");
       });
 
-    // Add package icon/initial
-    node.append("text")
-      .text(d => d.name.charAt(0).toUpperCase())
+    node
+      .append("text")
+      .text((d) => d.label.charAt(0).toUpperCase())
       .attr("text-anchor", "middle")
       .attr("dy", "0.35em")
-      .attr("font-size", d => d.size * 0.8)
+      .attr("font-size", (d) => d.size * 0.72)
       .attr("font-weight", "bold")
-      .attr("fill", "#fff")
-      .style("pointer-events", "none")
-      .style("user-select", "none");
+      .attr("fill", "#0f172a")
+      .style("pointer-events", "none");
 
-    // Add labels below nodes
-    node.append("text")
-      .text(d => d.name.length > 12 ? d.name.substring(0, 12) + '...' : d.name)
+    node
+      .append("text")
+      .text((d) => (d.label.length > 14 ? d.label.substring(0, 14) + "..." : d.label))
       .attr("x", 0)
-      .attr("y", d => d.size + 20)
+      .attr("y", (d) => d.size + 17)
       .attr("text-anchor", "middle")
       .attr("font-size", "11px")
-      .attr("font-weight", "500")
-      .attr("fill", "#e5e7eb")
-      .style("pointer-events", "none")
-      .style("user-select", "none");
+      .attr("font-weight", "600")
+      .attr("fill", "#1e293b")
+      .style("pointer-events", "none");
 
-    // Add tooltips
-    node.append("title")
-      .text(d => `${d.name}\nVersion: ${d.version}\nType: ${d.type}\nConnections: ${links.filter(l => l.source.id === d.id || l.target.id === d.id).length}`);
-
-    // Update positions on tick with smooth animation
     simulation.on("tick", () => {
-      // Keep nodes within bounds with padding
-      nodes.forEach(d => {
-        d.x = Math.max(50, Math.min(width - 50, d.x));
-        d.y = Math.max(50, Math.min(height - 50, d.y));
+      nodes.forEach((d) => {
+        d.x = Math.max(45, Math.min(width - 45, d.x));
+        d.y = Math.max(45, Math.min(height - 45, d.y));
       });
-
       link
-        .attr("x1", d => d.source.x)
-        .attr("y1", d => d.source.y)
-        .attr("x2", d => d.target.x)
-        .attr("y2", d => d.target.y);
-
-      node.attr("transform", d => `translate(${d.x},${d.y})`);
+        .attr("x1", (d) => d.source.x)
+        .attr("y1", (d) => d.source.y)
+        .attr("x2", (d) => d.target.x)
+        .attr("y2", (d) => d.target.y);
+      node.attr("transform", (d) => `translate(${d.x},${d.y})`);
     });
 
-    // Enhanced drag with physics
-    function drag(simulation) {
-      function dragstarted(event, d) {
-        if (!event.active) simulation.alphaTarget(0.3).restart();
-        d.fx = d.x;
-        d.fy = d.y;
-        d3.select(this).style("cursor", "grabbing");
-        
-        // Increase charge force when dragging for more dramatic effect
-        simulation.force("charge").strength(-600);
-      }
-
-      function dragged(event, d) {
-        d.fx = event.x;
-        d.fy = event.y;
-        
-        // Apply force to connected nodes for chain reaction
-        links.forEach(link => {
-          if (link.source.id === d.id) {
-            const dx = event.x - link.target.x;
-            const dy = event.y - link.target.y;
-            link.target.vx += dx * 0.1;
-            link.target.vy += dy * 0.1;
-          } else if (link.target.id === d.id) {
-            const dx = event.x - link.source.x;
-            const dy = event.y - link.source.y;
-            link.source.vx += dx * 0.1;
-            link.source.vy += dy * 0.1;
-          }
-        });
-      }
-
-      function dragended(event, d) {
-        if (!event.active) simulation.alphaTarget(0);
-        d.fx = null;
-        d.fy = null;
-        d3.select(this).style("cursor", "grab");
-        
-        // Reset charge force
-        simulation.force("charge").strength(-400);
-      }
-
-      return d3.drag()
-        .on("start", dragstarted)
-        .on("drag", dragged)
-        .on("end", dragended);
-    }
-
-    return () => {
-      simulation.stop();
-    };
-  }, [dependencies]);
+    return () => simulation.stop();
+  }, [dependencies, effectiveMode, fileGraph, projectName]);
 
   return (
-    <div className="bg-gradient-to-br from-gray-900 to-gray-800 rounded-lg p-6 shadow-2xl">
-      <div className="flex justify-between items-center mb-4">
-        <h3 className="text-2xl font-bold text-white">Interactive Dependency Graph</h3>
-        <div className="text-sm text-gray-400">
-          Drag nodes to explore connections
+    <div className="bg-white/85 border border-indigo-200 rounded-2xl p-6 shadow-md space-y-4">
+      <div className="flex flex-wrap justify-between items-center gap-3">
+        <div>
+          <h3 className="text-xl font-bold text-slate-900">
+            Interactive Dependency &amp; Blast-Radius Graph
+          </h3>
+          <div className="text-xs text-slate-600">
+            Click any node to compute downstream blast radius &amp; open file contents
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setGraphMode("files")}
+            disabled={!fileGraph?.nodes?.length}
+            className={`px-3 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+              effectiveMode === "files"
+                ? "bg-indigo-100 border-indigo-300 text-slate-900"
+                : "bg-sky-50 border-indigo-200 text-slate-700"
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 text-indigo-700" />
+            <span>File Blast-Radius ({fileGraph?.nodes?.length || 0})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setGraphMode("packages")}
+            className={`px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer ${
+              effectiveMode === "packages"
+                ? "bg-indigo-100 border-indigo-300 text-slate-900"
+                : "bg-sky-50 border-indigo-200 text-slate-700"
+            }`}
+          >
+            Packages ({dependencies?.total || 0})
+          </button>
         </div>
       </div>
-      
-      <div className="relative">
-        <svg ref={svgRef} className="rounded-lg shadow-inner"></svg>
-        
+
+      <div className="relative overflow-hidden rounded-xl border border-indigo-100">
+        <svg ref={svgRef} className="w-full rounded-xl"></svg>
+
         {selectedNode && (
-          <div className="absolute top-4 right-4 bg-gray-800 border border-gray-700 rounded-lg p-4 shadow-xl max-w-xs">
-            <div className="text-white font-semibold text-lg mb-2">{selectedNode.name}</div>
-            <div className="space-y-1 text-sm">
-              <div className="text-gray-300">
-                <span className="text-gray-400">Version:</span> {selectedNode.version}
-              </div>
-              <div className="text-gray-300">
-                <span className="text-gray-400">Type:</span>{' '}
-                <span className={selectedNode.type === 'production' ? 'text-blue-400' : 'text-green-400'}>
-                  {selectedNode.type}
-                </span>
-              </div>
+          <div className="absolute top-4 right-4 bg-white/95 border border-indigo-200 rounded-xl p-4 shadow-lg max-w-xs space-y-2">
+            <div className="text-slate-900 font-semibold text-sm break-all">
+              {selectedNode.fullPath || selectedNode.label}
             </div>
+            <div className="text-xs text-slate-700">{selectedNode.version}</div>
+            {impactInfo && (
+              <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-slate-900 space-y-0.5">
+                <div className="font-bold flex items-center gap-1">
+                  <ShieldAlert className="w-3.5 h-3.5 text-rose-700" />
+                  <span>Blast Risk: {impactInfo.risk_level} (Score {impactInfo.impact_score})</span>
+                </div>
+                <div>Direct callers: {impactInfo.direct_dependencies?.length || 0}</div>
+                <div>Indirect callers: {impactInfo.indirect_dependencies?.length || 0}</div>
+              </div>
+            )}
+            {selectedNode.fullPath && onOpenFile && (
+              <button
+                type="button"
+                onClick={() => onOpenFile({ path: selectedNode.fullPath })}
+                className="w-full py-1.5 rounded-lg bg-sky-100 hover:bg-indigo-100 border border-indigo-200 text-xs font-semibold text-slate-900 inline-flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5 text-indigo-700" />
+                <span>Inspect File</span>
+              </button>
+            )}
           </div>
         )}
-      </div>
-      
-      <div className="mt-6 flex gap-6 justify-center text-sm">
-        <div className="flex items-center gap-2">
-          <div className="w-5 h-5 rounded-full bg-blue-500 shadow-lg"></div>
-          <span className="text-gray-300 font-medium">Production Dependencies</span>
-        </div>
-        <div className="flex items-center gap-2">
-          <div className="w-5 h-5 rounded-full bg-green-500 shadow-lg"></div>
-          <span className="text-gray-300 font-medium">Development Dependencies</span>
-        </div>
-      </div>
-      
-      <div className="mt-4 text-center text-xs text-gray-500">
-        💡 Tip: Drag any node to see how dependencies are connected. Connected nodes will move together!
       </div>
     </div>
   );

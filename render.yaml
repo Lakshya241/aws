@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: devsense-backend-node
+    runtime: node
+    rootDir: devsense-backend-node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: GEMINI_MODEL
+        value: gemini-flash-lite-latest
+      - key: ALLOW_LOCAL_AUTH_FALLBACK
+        value: "true"
+      - key: MONGO_URI
+        sync: false
+      - key: MONGO_DB_NAME
+        value: devsense
+      - key: MONGO_USERS_COLLECTION
+        value: users
+      - key: JWT_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_REDIRECT_URI
+        sync: false
+      - key: FRONTEND_URL
+        sync: false

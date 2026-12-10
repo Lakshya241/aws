@@ -1,0 +1,24 @@
+{
+  "name": "devsense-backend-node",
+  "version": "1.0.0",
+  "description": "Full Node.js (Express) backend for DevSense AI: Auth, GitHub OAuth/Private Repos, Zipball/Git Ingestion, Hybrid Vector+TF-IDF Search, RL Bandit Engine, Dependency Analyzer & Gemini/Local LLM",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16",
+    "bcryptjs": "^2.4.3",
+    "cheerio": "^1.0.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "mongodb": "^6.12.0"
+  }
+}

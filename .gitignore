@@ -17,11 +17,23 @@ ENV/
 devsense-backend/data/repos/*
 devsense-backend/data/indexes/*
 devsense-backend/data/metadata/*
+devsense-backend/data/models/*
+devsense-backend/data/datasets/*
+devsense-backend/data/rl/*
+devsense-backend/data/auth/*
+devsense-backend/data/logs/*
+devsense-backend/data/feedback/*
+devsense-backend-node/data/*
 
 # Keep directory structure
 !devsense-backend/data/repos/.gitkeep
 !devsense-backend/data/indexes/.gitkeep
 !devsense-backend/data/metadata/.gitkeep
+!devsense-backend/data/models/.gitkeep
+!devsense-backend/data/datasets/.gitkeep
+!devsense-backend/data/rl/.gitkeep
+!devsense-backend/data/auth/.gitkeep
+!devsense-backend/data/logs/.gitkeep
 
 # Node
 node_modules/

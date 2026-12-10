@@ -1,16 +1,18 @@
-import { motion } from "framer-motion";
+import { motion as Motion } from "framer-motion";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
 
 export default function Hero3D() {
   const [mousePosition, setMousePosition] = useState({ x: 0, y: 0 });
   const navigate = useNavigate();
+  const { isAuthenticated } = useAuth();
 
   useEffect(() => {
     const handleMouseMove = (e) => {
       setMousePosition({
-        x: (e.clientX / window.innerWidth) * 20 - 10,
-        y: (e.clientY / window.innerHeight) * 20 - 10,
+        x: (e.clientX / window.innerWidth) * 24 - 12,
+        y: (e.clientY / window.innerHeight) * 24 - 12,
       });
     };
 
@@ -19,18 +21,18 @@ export default function Hero3D() {
   }, []);
 
   const shapes = [
-    { top: "10%", left: "10%", size: "300px", delay: 0, color: "from-blue-500/30 to-purple-500/30" },
-    { top: "60%", right: "10%", size: "200px", delay: 0.5, color: "from-cyan-500/20 to-blue-500/20" },
-    { top: "30%", right: "20%", size: "250px", delay: 1, color: "from-purple-500/25 to-pink-500/25" },
+    { top: "10%", left: "8%", size: "320px", color: "from-sky-200/60 to-indigo-200/50" },
+    { top: "58%", right: "8%", size: "240px", color: "from-emerald-200/50 to-cyan-200/50" },
+    { top: "28%", right: "18%", size: "260px", color: "from-purple-200/55 to-pink-200/45" },
   ];
 
   return (
-    <div className="relative w-full h-screen overflow-hidden bg-gradient-to-br from-slate-950 via-slate-900 to-black">
-      {/* Animated background shapes */}
+    <div className="relative w-full min-h-screen overflow-hidden text-slate-900">
+      {/* Mouse-reactive soft light aura */}
       {shapes.map((shape, idx) => (
-        <motion.div
+        <Motion.div
           key={idx}
-          className={`absolute rounded-full blur-3xl bg-gradient-to-r ${shape.color}`}
+          className={`absolute rounded-full blur-3xl bg-gradient-to-r ${shape.color} pointer-events-none`}
           style={{
             width: shape.size,
             height: shape.size,
@@ -38,71 +40,67 @@ export default function Hero3D() {
             left: shape.left,
             right: shape.right,
           }}
-          animate={{
-            x: mousePosition.x,
-            y: mousePosition.y,
-          }}
+          animate={{ x: mousePosition.x, y: mousePosition.y }}
           transition={{ type: "spring", stiffness: 50, damping: 30 }}
-          initial={{ opacity: 0 }}
-          whileInView={{ opacity: 1 }}
         />
       ))}
 
-      {/* Grid background */}
-      <div className="absolute inset-0 bg-[linear-gradient(rgba(255,255,255,.05)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,.05)_1px,transparent_1px)] bg-[size:50px_50px] [mask-image:radial-gradient(ellipse_at_center,black_0%,transparent_70%)]" />
+      {/* Subtle light grid */}
+      <div className="absolute inset-0 bg-[linear-gradient(rgba(99,102,241,.06)_1px,transparent_1px),linear-gradient(90deg,rgba(99,102,241,.06)_1px,transparent_1px)] bg-[size:48px_48px] [mask-image:radial-gradient(ellipse_at_center,black_0%,transparent_75%)] pointer-events-none" />
 
-      {/* Content */}
-      <div className="relative z-10 h-full flex items-center justify-center px-6">
-        <motion.div
-          className="text-center max-w-4xl"
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.8, delay: 0.2 }}
+      {/* 3D Perspective Hero Content */}
+      <div className="relative z-10 min-h-screen flex items-center justify-center px-6 pt-20 pb-12 perspective-3d">
+        <Motion.div
+          className="text-center max-w-4xl p-8 md:p-12 rounded-3xl bg-white/80 backdrop-blur-2xl border border-indigo-200/80 shadow-[0_24px_80px_rgba(99,102,241,0.16)]"
+          style={{ transformStyle: "preserve-3d" }}
+          animate={{
+            rotateX: -mousePosition.y * 0.25,
+            rotateY: mousePosition.x * 0.25,
+          }}
+          transition={{ type: "spring", stiffness: 120, damping: 24 }}
+          initial={{ opacity: 0, y: 24 }}
+          whileInView={{ opacity: 1, y: 0 }}
+          viewport={{ once: true }}
         >
-          <motion.h1
-            className="text-6xl md:text-8xl font-bold mb-6 bg-gradient-to-r from-blue-400 via-purple-400 to-pink-400 bg-clip-text text-transparent"
-            initial={{ opacity: 0, y: -20 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.8, delay: 0.4 }}
+          <Motion.h1
+            className="text-5xl md:text-7xl font-extrabold mb-6 bg-gradient-to-r from-sky-700 via-indigo-700 to-purple-700 bg-clip-text text-transparent"
+            style={{ transform: "translateZ(30px)" }}
           >
             DevSense AI
-          </motion.h1>
+          </Motion.h1>
 
-          <motion.p
-            className="text-2xl md:text-3xl text-gray-300 mb-8 font-light leading-relaxed"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ duration: 0.8, delay: 0.6 }}
-          >
+          <p className="text-2xl md:text-3xl text-slate-800 mb-6 font-medium leading-relaxed">
             Context-aware intelligence for
-            <span className="block text-transparent bg-gradient-to-r from-blue-400 to-purple-400 bg-clip-text mt-2">
-              real-world codebases
+            <span className="block bg-gradient-to-r from-indigo-700 to-purple-700 bg-clip-text text-transparent mt-1 font-semibold">
+              real-world codebases &amp; local webpages
             </span>
-          </motion.p>
+          </p>
 
-          <motion.div
-            className="max-w-2xl mx-auto mb-12 text-gray-400 text-lg leading-relaxed"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ duration: 0.8, delay: 0.8 }}
-          >
-            DevSense ingests full project codebases, folder structures, logs, and dependencies to provide project-specific debugging, impact analysis, and onboarding assistance. We transform your codebase into an intelligent knowledge base.
-          </motion.div>
+          <p className="max-w-2xl mx-auto mb-10 text-slate-700 text-lg leading-relaxed">
+            DevSense ingests full project codebases, local HTML/React webpages, folder structures, logs, and dependencies to provide project-specific debugging, impact analysis, and onboarding assistance. Powered by Gemini API + local ML &amp; Reinforcement Learning, we transform your repository into an intelligent self-improving knowledge base.
+          </p>
 
-          <motion.button
-            onClick={() => navigate('/app')}
-            className="px-8 py-4 bg-gradient-to-r from-blue-500 to-purple-600 text-white font-semibold rounded-lg relative overflow-hidden group cursor-pointer"
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.95 }}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ duration: 0.8, delay: 1 }}
-          >
-            <span className="relative z-10">Enter Platform</span>
-            <div className="absolute inset-0 bg-gradient-to-r from-purple-600 to-blue-500 opacity-0 group-hover:opacity-100 transition-opacity" />
-            <div className="absolute inset-0 shadow-glow-blue opacity-0 group-hover:opacity-100 transition-all" />
-          </motion.button>
-        </motion.div>
+          <div className="flex flex-wrap items-center justify-center gap-4">
+            <Motion.button
+              onClick={() => navigate(isAuthenticated ? "/app" : "/login")}
+              className="px-8 py-4 bg-gradient-to-r from-sky-200 via-indigo-200 to-purple-200 border border-indigo-300 text-slate-900 font-semibold rounded-2xl shadow-md hover:shadow-xl cursor-pointer"
+              whileHover={{ scale: 1.05, y: -2 }}
+              whileTap={{ scale: 0.96 }}
+            >
+              {isAuthenticated ? "Enter Platform" : "Login to Enter Platform"}
+            </Motion.button>
+            {!isAuthenticated && (
+              <Motion.button
+                onClick={() => navigate("/register")}
+                className="px-8 py-4 bg-white/95 border border-indigo-200 text-slate-900 font-semibold rounded-2xl shadow-sm hover:bg-indigo-50 cursor-pointer"
+                whileHover={{ scale: 1.05, y: -2 }}
+                whileTap={{ scale: 0.96 }}
+              >
+                Create Account
+              </Motion.button>
+            )}
+          </div>
+        </Motion.div>
       </div>
     </div>
   );

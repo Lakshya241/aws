@@ -1,164 +1,316 @@
+"""Fast repository, local directory, and local webpage ingestion pipeline."""
+import base64
+import io
 import os
-import json
-import subprocess
+import re
 import shutil
-import faiss
-import numpy as np
+import subprocess
 import time
-import tempfile
+import zipfile
 from pathlib import Path
-from app.query_engine import embed_text
+from typing import Callable, Optional, Tuple
+from urllib.parse import urlparse
 
-# ====== HARD LIMITS ======
-MAX_FILE_SIZE_KB = 500
-MAX_TOTAL_CHUNKS = 10000
-CHUNK_SIZE = 500
-CHUNK_OVERLAP = 100
-ALLOWED_EXTENSIONS = [".py", ".js", ".ts", ".tsx", ".java", ".md", ".json", ".jsx", ".go", ".rb", ".php", ".c", ".cpp", ".h", ".cs", ".swift", ".kt", ".rs"]
+import requests
 
-BASE_REPO_PATH = "data/repos"
+from app.config import (
+    DEFAULT_PROJECT_NAME,
+    MAX_CHUNKS,
+    MAX_FILE_SIZE_KB,
+    REPOS_DIR,
+    WORKSPACE_DIR,
+)
+from app.dependency_analyzer import build_dependency_graph
+from app.embeddings import generate_embeddings_batch
+from app.local_extractor import (
+    ALLOWED_EXTENSIONS,
+    SKIP_DIRS,
+    SKIP_FILES,
+    SKIP_SUFFIXES,
+    crawl_local_webpage_url,
+    extract_directory_corpus,
+)
+from app.vector_store import VectorStore
+
+# Cap per-repository chunks for snappy CPU embedding while keeping key source coverage.
+REPO_INGEST_MAX_CHUNKS = min(MAX_CHUNKS, 600)
 
 
-def chunk_text(text, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = start + chunk_size
-        chunks.append(text[start:end])
-        start += chunk_size - overlap
-    return chunks
-
-
-def ingest_repository(repo_url: str, project_name: str):
-    # Use Path for cross-platform compatibility
-    project_path = Path(BASE_REPO_PATH) / project_name
-    
-    # Clone repo - use cross-platform directory removal with retry
-    if project_path.exists():
+def _emit_progress(
+    progress_cb: Optional[Callable[[str, int, str], None]],
+    step: str,
+    progress: int,
+    message: str,
+):
+    if progress_cb is not None:
         try:
-            # On Windows, sometimes files are locked, so we need to be more aggressive
-            for attempt in range(3):
-                try:
-                    shutil.rmtree(project_path, ignore_errors=False)
-                    break
-                except Exception as e:
-                    if attempt < 2:
-                        time.sleep(1)  # Wait and retry
-                    else:
-                        # Last resort: use ignore_errors
-                        shutil.rmtree(project_path, ignore_errors=True)
-            
-            # Wait to ensure cleanup is complete
-            time.sleep(0.5)
-        except Exception as e:
-            print(f"Warning: Could not fully remove old directory: {e}")
-    
-    # Ensure parent directory exists
-    project_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    # Clone to a temporary directory first (outside OneDrive) to avoid sync issues
-    with tempfile.TemporaryDirectory() as temp_dir:
-        temp_clone_path = Path(temp_dir) / project_name
-        
+            progress_cb(step, progress, message)
+        except Exception:
+            pass
+
+
+def _build_git_env(target_url: str, github_token: Optional[str]) -> dict:
+    """Create process-only git env supplying HTTPS auth via GIT_CONFIG_* without touching disk."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    clean_token = (github_token or "").strip()
+    if clean_token and target_url.lower().startswith(("https://github.com/", "http://github.com/")):
+        basic = base64.b64encode(f"x-access-token:{clean_token}".encode("utf-8")).decode("ascii")
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = f"Authorization: Basic {basic}"
+    return env
+
+
+def _scrub_secret(text: str, secret: Optional[str]) -> str:
+    if secret and text:
+        return text.replace(secret, "***")
+    return text
+
+
+def _clear_directory(target: Path):
+    """Remove an existing directory with retry handling for Windows file locks."""
+    if not target.exists():
+        return
+    for attempt in range(3):
         try:
-            print(f"Cloning to temporary directory: {temp_clone_path}")
-            # Clone to temp directory
-            result = subprocess.run(
-                ["git", "clone", "--depth", "1", repo_url, str(temp_clone_path)],
-                capture_output=True,
-                text=True,
-                timeout=300  # 5 minute timeout
-            )
-            
-            if result.returncode != 0 and "Clone succeeded" not in result.stderr:
-                raise Exception(f"Git clone failed: {result.stderr}")
-            
-            print("Clone completed, moving to final location...")
-            
-            # Now copy from temp to final location (this avoids git checkout issues)
-            shutil.copytree(temp_clone_path, project_path, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
-            
-            print(f"Repository copied to: {project_path}")
-                
-        except subprocess.TimeoutExpired:
-            raise Exception("Repository clone timed out (>5 minutes)")
-        except Exception as e:
-            raise Exception(f"Failed to clone repository: {str(e)}")
+            shutil.rmtree(target, ignore_errors=False)
+            return
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.35)
+            else:
+                shutil.rmtree(target, ignore_errors=True)
 
-    all_chunks = []
-    embeddings = []
 
-    # Walk through the cloned repository
-    for root, dirs, files in os.walk(project_path):
-        # Skip heavy folders and .git
-        dirs[:] = [d for d in dirs if d not in ["node_modules", ".git", "build", "dist", "__pycache__", "venv", ".venv"]]
+def _parse_github_owner_repo(target_url: str) -> Optional[Tuple[str, str]]:
+    """Extract (owner, repo) from HTTPS or SSH GitHub URLs cleanly."""
+    clean = (target_url or "").strip()
+    if clean.startswith("git@github.com:"):
+        path = clean.split(":", 1)[1]
+    else:
+        parsed = urlparse(clean)
+        if parsed.netloc.lower() not in {"github.com", "www.github.com"}:
+            return None
+        path = parsed.path
 
-        for file in files:
-            file_path = Path(root) / file
+    parts = [p for p in path.strip("/").split("/") if p]
+    if len(parts) < 2:
+        return None
+    owner, repo = parts[0], parts[1]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not owner or not repo:
+        return None
+    return owner, repo
 
-            # Check file extension
-            if not any(file.endswith(ext) for ext in ALLOWED_EXTENSIONS):
+
+def _is_extractable_repo_member(rel_path: str, file_size: int) -> bool:
+    """Filter archive members on the fly so lockfiles, node_modules, and blobs are skipped."""
+    if not rel_path or rel_path.endswith("/"):
+        return False
+    parts = rel_path.split("/")
+    if any(part in SKIP_DIRS or (part.startswith(".") and part not in {".gitignore", ".env.example"}) for part in parts[:-1]):
+        return False
+    fname = parts[-1]
+    fname_lower = fname.lower()
+    if fname_lower in SKIP_FILES or fname_lower.endswith(SKIP_SUFFIXES):
+        return False
+    if file_size > MAX_FILE_SIZE_KB * 1024:
+        return False
+    if fname_lower.endswith(".json") and fname_lower not in {"package.json", "manifest.json"} and file_size > 25 * 1024:
+        return False
+    if fname_lower in {".gitignore", ".env.example", "dockerfile", "makefile"}:
+        return True
+    return any(fname_lower.endswith(ext) for ext in ALLOWED_EXTENSIONS)
+
+
+def _download_github_zipball(
+    owner: str,
+    repo: str,
+    project_path: Path,
+    github_token: Optional[str] = None,
+) -> bool:
+    """Fast-path GitHub archive download + filtered extraction without git pack history overhead."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "DevSense-AI-App",
+    }
+    if github_token:
+        headers["Authorization"] = f"Bearer {github_token.strip()}"
+
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/zipball"
+    resp = requests.get(api_url, headers=headers, stream=True, timeout=35)
+    if resp.status_code in {401, 403, 404}:
+        return False
+    resp.raise_for_status()
+
+    # Cap memory buffer at 65 MB; giant repos fall back to shallow git clone.
+    buf = io.BytesIO()
+    total_bytes = 0
+    max_zip_bytes = 65 * 1024 * 1024
+    for chunk in resp.iter_content(chunk_size=131072):
+        if chunk:
+            total_bytes += len(chunk)
+            if total_bytes > max_zip_bytes:
+                return False
+            buf.write(chunk)
+
+    buf.seek(0)
+    project_path.mkdir(parents=True, exist_ok=True)
+    base_resolved = project_path.resolve()
+
+    with zipfile.ZipFile(buf) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
                 continue
-
-            # Check file size
-            try:
-                file_size_kb = file_path.stat().st_size / 1024
-                if file_size_kb > MAX_FILE_SIZE_KB:
-                    continue
-            except:
+            raw_parts = Path(info.filename).parts
+            rel_parts = raw_parts[1:] if len(raw_parts) > 1 else raw_parts
+            if not rel_parts:
                 continue
-
-            # Read and process file
-            try:
-                with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                    content = f.read()
-
-                chunks = chunk_text(content)
-
-                for chunk in chunks:
-                    if len(all_chunks) >= MAX_TOTAL_CHUNKS:
-                        print(f"Chunk limit ({MAX_TOTAL_CHUNKS}) reached. Stopping ingestion.")
-                        break
-
-                    embedding = embed_text(chunk)
-                    embeddings.append(embedding)
-                    all_chunks.append({
-                        "file": str(file_path),
-                        "content": chunk
-                    })
-
-            except Exception as e:
-                print(f"Error processing {file_path}: {e}")
+            rel_posix = "/".join(rel_parts)
+            # Extract all safe lightweight non-ignored files so File Tree stays accurate.
+            if any(p in SKIP_DIRS for p in rel_parts[:-1]):
                 continue
+            if info.file_size > 1024 * 1024:
+                continue
+            dest = (project_path / Path(*rel_parts)).resolve()
+            if not str(dest).startswith(str(base_resolved)):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    return True
 
-        if len(all_chunks) >= MAX_TOTAL_CHUNKS:
-            break
 
-    if not embeddings:
-        return {"message": "No valid files found.", "chunk_count": 0}
+def _ingest_chunks(
+    chunks: list,
+    file_list: list,
+    project_name: str,
+    progress_cb: Optional[Callable[[str, int, str], None]] = None,
+) -> dict:
+    """Embed extracted chunks, persist FAISS + metadata, and update dependency graph."""
+    if not chunks:
+        return {"message": "No valid files or webpage content found.", "chunk_count": 0}
 
-    # Convert to numpy array
-    embedding_matrix = np.vstack(embeddings).astype("float32")
+    _emit_progress(progress_cb, "embedding", 65, f"Generating embeddings for {len(chunks)} chunks...")
+    texts = [
+        f"{c.get('file_path', '')} {c.get('source_type', '')}\n{c.get('content', '')}"
+        for c in chunks
+    ]
+    embeddings = generate_embeddings_batch(texts)
 
-    dimension = embedding_matrix.shape[1]
-    index = faiss.IndexFlatL2(dimension)
-    index.add(embedding_matrix)
+    _emit_progress(progress_cb, "indexing", 80, "Saving FAISS index & building dependency graph...")
+    store = VectorStore(project_name)
+    store.add_embeddings(embeddings, chunks)
+    store.save()
 
-    # Save per-project index
-    indexes_dir = Path("data/indexes")
-    metadata_dir = Path("data/metadata")
-    indexes_dir.mkdir(parents=True, exist_ok=True)
-    metadata_dir.mkdir(parents=True, exist_ok=True)
-
-    index_path = indexes_dir / f"{project_name}.index"
-    chunks_path = metadata_dir / f"{project_name}.json"
-
-    faiss.write_index(index, str(index_path))
-
-    with open(chunks_path, "w", encoding="utf-8") as f:
-        json.dump(all_chunks, f)
+    if file_list:
+        build_dependency_graph(file_list, project_name=project_name)
 
     return {
         "message": "Ingested successfully",
-        "chunk_count": len(all_chunks)
+        "chunk_count": len(chunks),
+        "file_count": len(file_list),
+        "project_name": project_name,
     }
+
+
+def ingest_repository(
+    repo_url: str,
+    project_name: str = DEFAULT_PROJECT_NAME,
+    github_token: Optional[str] = None,
+    allow_local_workspace: bool = True,
+    progress_cb: Optional[Callable[[str, int, str], None]] = None,
+) -> dict:
+    """Ingest a remote (public or authenticated private) Git repo, local folder, or webpage URL."""
+    target = (repo_url or "").strip()
+
+    # 1. Local workspace webpages & codebase shortcut (only when local workspace mode is enabled)
+    if target.lower() in {"", "local", "local-project", "workspace", "devsense-local"}:
+        if not allow_local_workspace:
+            raise ValueError("Please provide a repository URL (for example a GitHub URL) or webpage URL.")
+        from app.local_ml import train_local_ml_and_index
+
+        report = train_local_ml_and_index(project_name=project_name or DEFAULT_PROJECT_NAME)
+        return {
+            "message": "Local webpages and codebase ingested and ML model trained",
+            **report,
+        }
+
+    # 2. Localhost / HTTP webpage URL crawl
+    if target.startswith(("http://localhost", "http://127.0.0.1")) or (
+        target.startswith(("http://", "https://")) and "github.com" not in target and not target.endswith(".git")
+    ):
+        _emit_progress(progress_cb, "crawling", 25, f"Crawling {target}...")
+        chunks = crawl_local_webpage_url(target, max_pages=15)
+        return _ingest_chunks(chunks, [], project_name, progress_cb=progress_cb)
+
+    # 3. Local filesystem path (only allowed when local workspace mode is enabled)
+    if allow_local_workspace:
+        local_path = Path(target)
+        if not local_path.exists() and (WORKSPACE_DIR / target).exists():
+            local_path = WORKSPACE_DIR / target
+        if local_path.exists():
+            _emit_progress(progress_cb, "extracting", 35, "Extracting local directory files...")
+            corpus = extract_directory_corpus(
+                [local_path],
+                base_dir=local_path if local_path.is_dir() else local_path.parent,
+                max_chunks=REPO_INGEST_MAX_CHUNKS,
+                max_file_size_kb=MAX_FILE_SIZE_KB,
+            )
+            return _ingest_chunks(corpus["chunks"], corpus["files"], project_name, progress_cb=progress_cb)
+
+    # 4. Remote Git repository acquisition (fast GitHub archive API first, shallow git clone fallback)
+    project_path = REPOS_DIR / project_name
+    _clear_directory(project_path)
+    project_path.parent.mkdir(parents=True, exist_ok=True)
+
+    _emit_progress(progress_cb, "downloading", 20, "Downloading repository snapshot...")
+    downloaded_via_zip = False
+    gh_pair = _parse_github_owner_repo(target)
+    if gh_pair:
+        try:
+            downloaded_via_zip = _download_github_zipball(
+                gh_pair[0], gh_pair[1], project_path, github_token=github_token
+            )
+        except Exception:
+            downloaded_via_zip = False
+        if not downloaded_via_zip:
+            _clear_directory(project_path)
+
+    if not downloaded_via_zip:
+        _emit_progress(progress_cb, "cloning", 28, "Cloning repository via Git (shallow single-branch)...")
+        git_env = _build_git_env(target, github_token)
+        try:
+            result = subprocess.run(
+                ["git", "clone", "--depth", "1", "--single-branch", target, str(project_path)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                env=git_env,
+            )
+            if result.returncode != 0 and "Clone succeeded" not in result.stderr:
+                stderr_clean = _scrub_secret(result.stderr, github_token)
+                if "authentication failed" in stderr_clean.lower() or "could not read username" in stderr_clean.lower():
+                    raise Exception(
+                        "Repository requires GitHub authentication. Connect your GitHub account first to access private repos."
+                    )
+                raise Exception(f"Git clone failed: {stderr_clean}")
+            _clear_directory(project_path / ".git")
+        except subprocess.TimeoutExpired:
+            _clear_directory(project_path)
+            raise Exception("Repository clone timed out (>3 minutes)")
+        except Exception as e:
+            _clear_directory(project_path)
+            raise Exception(f"Failed to clone repository: {_scrub_secret(str(e), github_token)}")
+
+    _emit_progress(progress_cb, "extracting", 48, "Extracting source files & component summaries...")
+    corpus = extract_directory_corpus(
+        [project_path],
+        base_dir=project_path,
+        max_chunks=REPO_INGEST_MAX_CHUNKS,
+        max_file_size_kb=MAX_FILE_SIZE_KB,
+    )
+    return _ingest_chunks(corpus["chunks"], corpus["files"], project_name, progress_cb=progress_cb)

@@ -3,6 +3,7 @@ import mermaid from "mermaid";
 import { Download } from "lucide-react";
 
 let mermaidInitialized = false;
+let mermaidRenderSeq = 0;
 
 const BLOCKED_SVG_TAGS = new Set([
   "script",
@@ -32,13 +33,21 @@ function isUnsafeUri(value) {
 
 /**
  * Parse and sanitize Mermaid-generated SVG DOM before mounting it safely via DOM refs.
+ * Uses text/html parsing because Mermaid v12 foreignObject labels emit HTML5 tags like <br>.
  */
 function parseSanitizedSvg(rawSvg) {
   if (!rawSvg || typeof DOMParser === "undefined") return null;
   const parser = new DOMParser();
-  const doc = parser.parseFromString(String(rawSvg), "image/svg+xml");
-  const root = doc.documentElement;
-  if (!root || root.tagName.toLowerCase() !== "svg" || root.querySelector("parsererror")) {
+  const htmlDoc = parser.parseFromString(String(rawSvg), "text/html");
+  let root = htmlDoc.body?.querySelector("svg");
+  if (!root) {
+    const xmlDoc = parser.parseFromString(String(rawSvg), "image/svg+xml");
+    const candidate = xmlDoc.documentElement;
+    if (candidate && candidate.tagName.toLowerCase() === "svg" && !candidate.querySelector("parsererror")) {
+      root = candidate;
+    }
+  }
+  if (!root) {
     return null;
   }
 
@@ -98,8 +107,11 @@ export default function MermaidDiagram({ chart = "", title = "Architecture Diagr
       mermaidInitialized = true;
     }
 
+    mermaidRenderSeq += 1;
+    const uniqueGraphId = `devsense_mermaid_${renderId}_${mermaidRenderSeq}`;
+
     mermaid
-      .render(`devsense_mermaid_${renderId}`, raw)
+      .render(uniqueGraphId, raw)
       .then(({ svg }) => {
         if (!active) return;
         const sanitizedRoot = parseSanitizedSvg(svg);
@@ -111,9 +123,6 @@ export default function MermaidDiagram({ chart = "", title = "Architecture Diagr
         const serialized = new XMLSerializer().serializeToString(sanitizedRoot);
         setSvgMarkup(serialized);
         setRenderError("");
-        if (svgContainerRef.current) {
-          svgContainerRef.current.replaceChildren(document.importNode(sanitizedRoot, true));
-        }
       })
       .catch((err) => {
         if (active) {

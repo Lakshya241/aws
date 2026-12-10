@@ -151,17 +151,20 @@ router.get("/architecture-diagram", (req, res) => {
   if (districtEdges.size === 0) {
     // Connect top hub files inside the primary district if cross-folder edges are empty.
     const topNodes = [...graph.nodes].sort((a, b) => b.impact_score - a.impact_score).slice(0, 8);
+    const topIds = new Set(topNodes.map((n) => n.id));
     lines.length = 1;
     for (const n of topNodes) {
       const nid = `f_${n.id.replace(/[^a-zA-Z0-9_]/g, "_")}`;
-      lines.push(`  ${nid}["${n.name}\\n(${n.lines}L)"]`);
+      const safeLabel = `${n.name} (${n.lines}L)`.replace(/"/g, "'");
+      lines.push(`  ${nid}["${safeLabel}"]`);
     }
-    for (const e of graph.edges.slice(0, 14)) {
-      if (topNodes.some((n) => n.id === e.source) && topNodes.some((n) => n.id === e.target)) {
-        const sId = `f_${e.source.replace(/[^a-zA-Z0-9_]/g, "_")}`;
-        const tId = `f_${e.target.replace(/[^a-zA-Z0-9_]/g, "_")}`;
-        lines.push(`  ${sId} --> ${tId}`);
-      }
+    const innerEdges = graph.edges
+      .filter((e) => topIds.has(e.source) && topIds.has(e.target))
+      .slice(0, 18);
+    for (const e of innerEdges) {
+      const sId = `f_${e.source.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+      const tId = `f_${e.target.replace(/[^a-zA-Z0-9_]/g, "_")}`;
+      lines.push(`  ${sId} --> ${tId}`);
     }
   } else {
     for (const [pair, count] of Array.from(districtEdges.entries()).slice(0, 18)) {
